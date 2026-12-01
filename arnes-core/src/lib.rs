@@ -24,7 +24,7 @@ pub use error::{ArnesError, Result};
 pub use message::{ContentBlock, Message, StopReason};
 pub use thinking::{EchoRule, Effort, ThinkingMode, parse_named};
 pub use tool::{Tool, ToolInputSchema, ToolResult, ToolUse};
-pub use usage::Usage;
+pub use usage::{CacheCreation, Usage};
 
 /// The one `max_tokens` default — config, conversation and client all read
 /// it, so the configured value and the sent value cannot disagree.

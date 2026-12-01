@@ -1286,6 +1286,7 @@ impl ArnesConfig {
             max_retries: self.max_retries.unwrap_or(3),
             retry_base: std::time::Duration::from_millis(self.retry_base_ms.unwrap_or(500)),
             extra_headers: self.extra_headers.iter().map(|h| (h.name.clone(), h.value.clone())).collect(),
+            cache: arnes_anthropic::CachePlan::OFF,
         })
     }
 

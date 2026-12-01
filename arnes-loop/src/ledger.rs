@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn cost_uses_hit_miss_and_output_rates() {
-        let u = Usage { input_tokens: 1_000_000, output_tokens: 1_000_000, cache_read_input_tokens: Some(1_000_000), cache_creation_input_tokens: None };
+        let u = Usage { input_tokens: 1_000_000, output_tokens: 1_000_000, cache_read_input_tokens: Some(1_000_000), cache_creation_input_tokens: None, cache_creation: None };
         let p = price("deepseek", "deepseek-flash", true).unwrap();
         assert!((cost(&u, p) - (0.006 + 0.30 + 1.20)).abs() < 1e-9);
         let off = price("deepseek", "deepseek-flash", false).unwrap();
@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn hit_ratio() {
-        let t = Totals { usage: Usage { input_tokens: 20, output_tokens: 5, cache_read_input_tokens: Some(80), cache_creation_input_tokens: None }, ..Totals::default() };
+        let t = Totals { usage: Usage { input_tokens: 20, output_tokens: 5, cache_read_input_tokens: Some(80), cache_creation_input_tokens: None, cache_creation: None }, ..Totals::default() };
         assert!((t.cache_hit_ratio() - 0.8).abs() < 1e-9);
         assert_eq!(Totals::default().cache_hit_ratio(), 0.0);
     }
@@ -257,7 +257,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("arnes-ledger-{}", std::process::id()));
         let path = dir.join("usage.jsonl");
         let ledger = Ledger::new(Some(path.clone()));
-        let u = Usage { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: Some(900), cache_creation_input_tokens: None };
+        let u = Usage { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: Some(900), cache_creation_input_tokens: None, cache_creation: None };
         ledger.record(&served("deepseek", "deepseek", false), "deepseek-flash", &u);
         ledger.record(&served("deepseek", "deepseek", false), "deepseek-flash", &u);
         // The fleet's own reader is the contract: attribution-forge et al.

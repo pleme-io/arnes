@@ -10,6 +10,16 @@ pub struct Usage {
     pub cache_creation_input_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_input_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation: Option<CacheCreation>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct CacheCreation {
+    #[serde(default)]
+    pub ephemeral_5m_input_tokens: u32,
+    #[serde(default)]
+    pub ephemeral_1h_input_tokens: u32,
 }
 
 impl Usage {
@@ -24,6 +34,16 @@ impl Usage {
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cache_creation_input_tokens = add_opt(self.cache_creation_input_tokens, other.cache_creation_input_tokens);
         self.cache_read_input_tokens = add_opt(self.cache_read_input_tokens, other.cache_read_input_tokens);
+        self.cache_creation = match (self.cache_creation, other.cache_creation) {
+            (None, None) => None,
+            (a, b) => {
+                let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
+                Some(CacheCreation {
+                    ephemeral_5m_input_tokens: a.ephemeral_5m_input_tokens.saturating_add(b.ephemeral_5m_input_tokens),
+                    ephemeral_1h_input_tokens: a.ephemeral_1h_input_tokens.saturating_add(b.ephemeral_1h_input_tokens),
+                })
+            }
+        };
     }
 }
 
@@ -48,5 +68,9 @@ mod tests {
         // Cache reads are billed tokens too; total() used to drop them
         // (docs/token-efficiency.md A8), undercounting a cached session.
         assert_eq!(a.total(), 180 + 35);
+        assert_eq!(a.cache_creation, None);
+        a.merge(Usage { cache_creation: Some(CacheCreation { ephemeral_5m_input_tokens: 7, ephemeral_1h_input_tokens: 0 }), ..Default::default() });
+        a.merge(Usage { cache_creation: Some(CacheCreation { ephemeral_5m_input_tokens: 1, ephemeral_1h_input_tokens: 9 }), ..Default::default() });
+        assert_eq!(a.cache_creation, Some(CacheCreation { ephemeral_5m_input_tokens: 8, ephemeral_1h_input_tokens: 9 }));
     }
 }

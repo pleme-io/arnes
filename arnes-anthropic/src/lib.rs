@@ -5,9 +5,12 @@
 //! `send()` returns a parsed `Message` + `StopReason` + `Usage`. Streaming
 //! support is interface-ready; the SSE parser lands in phase 2.
 
+pub mod cache;
 pub mod catalog;
 pub mod reach;
 pub mod stream;
+
+pub use cache::{Breakpoint, Breakpoints, CacheControl, CacheOrderError, CachePlan};
 
 use arnes_core::{ContentBlock, Conversation, EchoRule, Message, Role, StopReason, ThinkingMode, Tool, Usage};
 use serde::{Deserialize, Serialize};
@@ -127,6 +130,7 @@ pub struct RequestParams {
     /// First backoff; doubles per attempt unless `retry-after` says otherwise.
     pub retry_base: std::time::Duration,
     pub extra_headers: Vec<(String, String)>,
+    pub cache: CachePlan,
 }
 
 impl Default for RequestParams {
@@ -143,6 +147,7 @@ impl Default for RequestParams {
             max_retries: 0,
             retry_base: std::time::Duration::from_millis(500),
             extra_headers: Vec::new(),
+            cache: CachePlan::OFF,
         }
     }
 }
@@ -294,16 +299,26 @@ impl AnthropicClient {
     fn body(&self, conv: &Conversation, tools: &[Tool], model: &str) -> MessagesRequest {
         let p = &self.params;
         let messages = if p.echo.echoes(!tools.is_empty()) { conv.messages.clone() } else { strip_thinking(&conv.messages) };
+        let system = match (&conv.system, &self.system_note) {
+            (s, None) => s.clone(),
+            (None, Some(n)) => Some(n.clone()),
+            (Some(s), Some(n)) => Some(format!("{s}\n\n{n}")),
+        };
+        let last = tools.len().saturating_sub(1);
         MessagesRequest {
             model: model.to_string(),
             messages,
-            system: match (&conv.system, &self.system_note) {
-                (s, None) => s.clone(),
-                (None, Some(n)) => Some(n.clone()),
-                (Some(s), Some(n)) => Some(format!("{s}\n\n{n}")),
-            },
+            system: system.map(|text| match p.cache.system().control() {
+                None => SystemField::Text(text),
+                Some(cache_control) => SystemField::Blocks([SystemBlock { kind: "text", text, cache_control }]),
+            }),
             max_tokens: conv.max_tokens.unwrap_or(arnes_core::DEFAULT_MAX_TOKENS),
-            tools: if tools.is_empty() { None } else { Some(tools.to_vec()) },
+            tools: if tools.is_empty() {
+                None
+            } else {
+                Some(tools.iter().enumerate().map(|(i, tool)| WireTool { tool: tool.clone(), cache_control: if i == last { p.cache.tools().control() } else { None } }).collect())
+            },
+            cache_control: p.cache.tail().control(),
             temperature: p.temperature,
             top_p: p.top_p,
             top_k: p.top_k,
@@ -490,14 +505,39 @@ struct OutputConfig {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum SystemField {
+    Text(String),
+    Blocks([SystemBlock; 1]),
+}
+
+#[derive(Debug, Serialize)]
+struct SystemBlock {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: String,
+    cache_control: CacheControl,
+}
+
+#[derive(Debug, Serialize)]
+struct WireTool {
+    #[serde(flatten)]
+    tool: Tool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
+}
+
+#[derive(Debug, Serialize)]
 struct MessagesRequest {
     pub model: String,
     pub messages: Vec<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub system: Option<String>,
+    system: Option<SystemField>,
     pub max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<Tool>>,
+    tools: Option<Vec<WireTool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -757,6 +797,80 @@ mod tests {
         assert_eq!(v["thinking"]["type"], "disabled");
         assert!(v["thinking"].get("budget_tokens").is_none());
         assert!(v.get("output_config").is_none());
+    }
+
+    fn cached_request(plan: CachePlan) -> (AnthropicClient, Conversation, Vec<Tool>) {
+        let tool = |name: &str| Tool { name: name.into(), description: "d".into(), input_schema: arnes_core::ToolInputSchema(serde_json::json!({"type": "object"})) };
+        let mut conv = Conversation::new(arnes_core::ConversationId(1), "claude-opus-5-5");
+        conv.system = Some("the vocabulary prefix".into());
+        conv.push(Message::user_text("hi"));
+        let c = AnthropicClient::with_key(key("k")).with_params(RequestParams { cache: plan, ..RequestParams::default() });
+        (c, conv, vec![tool("read"), tool("write")])
+    }
+
+    #[test]
+    fn no_breakpoint_puts_no_cache_control_on_the_wire() {
+        let (c, conv, tools) = cached_request(CachePlan::OFF);
+        let bytes = serde_json::to_string(&c.body(&conv, &tools, &conv.model)).unwrap();
+        assert!(!bytes.contains("cache_control"), "{bytes}");
+        assert!(bytes.contains(r#""system":"the vocabulary prefix""#), "the system prompt stays a plain string: {bytes}");
+        let plain: MessagesResponse = serde_json::from_str(LOCAL_REPLY).unwrap();
+        assert_eq!((plain.usage.cache_read_input_tokens, plain.usage.cache_creation_input_tokens, plain.usage.cache_creation), (None, None, None));
+    }
+
+    #[test]
+    fn the_same_request_renders_the_same_body_bytes_with_breakpoints_where_the_plan_puts_them() {
+        let plan = CachePlan::try_from(Breakpoints { tools: Breakpoint::OneHour, system: Breakpoint::OneHour, tail: Breakpoint::FiveMinutes }).unwrap();
+        let render = || {
+            let (c, conv, tools) = cached_request(plan);
+            serde_json::to_string(&c.body(&conv, &tools, &conv.model)).unwrap()
+        };
+        let (a, b) = (render(), render());
+        assert_eq!(a, b);
+        let v: serde_json::Value = serde_json::from_str(&a).unwrap();
+        let hour = serde_json::json!({"type": "ephemeral", "ttl": "1h"});
+        assert_eq!(v["tools"][1]["cache_control"], hour, "the last tool carries the breakpoint");
+        assert!(v["tools"][0].get("cache_control").is_none(), "only the last tool: {a}");
+        assert_eq!(v["system"], serde_json::json!([{"type": "text", "text": "the vocabulary prefix", "cache_control": hour}]));
+        assert_eq!(v["cache_control"], serde_json::json!({"type": "ephemeral"}));
+    }
+
+    #[tokio::test]
+    async fn the_cache_usage_the_api_reports_reaches_the_caller() {
+        const CACHED: &str = r#"{"id":"m","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1,"cache_creation_input_tokens":248,"cache_read_input_tokens":1800,"cache_creation":{"ephemeral_5m_input_tokens":148,"ephemeral_1h_input_tokens":100}}}"#;
+        let (url, seen) = testing::one_shot_server("200 OK", CACHED);
+        let plan = CachePlan::try_from(Breakpoints { system: Breakpoint::FiveMinutes, ..Breakpoints::default() }).unwrap();
+        let (c, conv, _) = cached_request(plan);
+        let resp = c.with_base_url(url).send(&conv, &[]).await.unwrap();
+        assert!(seen.join().unwrap().contains(r#""cache_control":{"type":"ephemeral"}"#));
+        let u = resp.usage;
+        assert_eq!((u.cache_creation_input_tokens, u.cache_read_input_tokens), (Some(248), Some(1800)));
+        assert_eq!(u.cache_creation, Some(arnes_core::CacheCreation { ephemeral_5m_input_tokens: 148, ephemeral_1h_input_tokens: 100 }));
+    }
+
+    #[tokio::test]
+    #[ignore = "live: spends tokens; needs ARNES_LIVE_ANTHROPIC_KEY_FILE naming a key file"]
+    async fn a_live_repeat_reads_the_cache_and_a_changed_prefix_byte_writes_it() {
+        let path = std::env::var_os("ARNES_LIVE_ANTHROPIC_KEY_FILE").expect("ARNES_LIVE_ANTHROPIC_KEY_FILE is unset: a skip must not pass as a run");
+        let raw = std::fs::read_to_string(path).expect("the key file is unreadable");
+        let plan = CachePlan::try_from(Breakpoints { system: Breakpoint::FiveMinutes, ..Breakpoints::default() }).unwrap();
+        let client = AnthropicClient::with_key(cofre_secret::Secret::new(raw.trim()).expect("the key file is empty")).with_params(RequestParams { cache: plan, ..RequestParams::default() });
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let words = (0..1500).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let ask = |lead: char| {
+            let mut conv = Conversation::new(arnes_core::ConversationId(1), "claude-opus-5-5");
+            conv.system = Some(format!("{lead} {nonce} {words}"));
+            conv.max_tokens = Some(256);
+            conv.push(Message::user_text("Reply with the word ok."));
+            conv
+        };
+        let first = client.send(&ask('a'), &[]).await.unwrap().usage;
+        assert!(first.cache_creation_input_tokens.unwrap_or(0) > 0, "a cold prefix is written: {first:?}");
+        let second = client.send(&ask('a'), &[]).await.unwrap().usage;
+        assert!(second.cache_read_input_tokens.unwrap_or(0) > 0, "the repeat reads it: {second:?}");
+        let changed = client.send(&ask('b'), &[]).await.unwrap().usage;
+        assert!(changed.cache_creation_input_tokens.unwrap_or(0) > 0, "one changed prefix byte writes anew: {changed:?}");
+        assert_eq!(changed.cache_read_input_tokens.unwrap_or(0), 0, "and reads nothing: {changed:?}");
     }
 
     #[test]
