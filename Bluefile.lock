@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "bluefile_b3": "b3:e1d7b82552fee1c8bc4b671e55c89a6d43c038147a46966403f3ac15a6d21d66",
+  "bluefile_b3": "b3:eb61e03eed03af99d6462fb9de8476c8515e777d3870149daab43a4202ce434e",
   "manifest": {
     "schema": 1,
     "name": "arnes-bidamas",
@@ -16,6 +16,7 @@
     "checks": {},
     "apps": {},
     "catalog": "bidamas/CATALOG.md",
+    "coverage": "gen/test-beside.b",
     "generated": {
       "kernel-ratchet": {
         "output": "docs/kernel-ratchet.txt",

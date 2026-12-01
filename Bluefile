@@ -9,6 +9,7 @@ package("arnes-bidamas", "0.1.0")
 
 packages("bidamas")
 catalog("bidamas/CATALOG.md")
+coverage("gen/test-beside.b")
 generate(
   "kernel-ratchet",
   "docs/kernel-ratchet.txt",
